@@ -181,6 +181,10 @@ def parse_upstox_chain(recs, target_strike=None):
         pe_gr = pe_opt.get("option_greeks") or {}
         ce_oi = float(ce_md.get("oi") or 0)
         pe_oi = float(pe_md.get("oi") or 0)
+        ce_prev_oi = float(ce_md.get("prev_oi") or 0)
+        pe_prev_oi = float(pe_md.get("prev_oi") or 0)
+        ce_doi = ce_oi - ce_prev_oi
+        pe_doi = pe_oi - pe_prev_oi
         ce_total += ce_oi
         pe_total += pe_oi
         call_walls[strike_f] = call_walls.get(strike_f, 0.0) + ce_oi
@@ -189,12 +193,18 @@ def parse_upstox_chain(recs, target_strike=None):
         quotes[strike_f] = {
             "ce_ltp": float(ce_md.get("ltp") or 0),
             "ce_oi": int(ce_oi),
+            "ce_doi": int(ce_doi),
+            "ce_vol": int(float(ce_md.get("volume") or 0)),
             "ce_iv": round(float(ce_gr.get("iv") or 0), 1),
             "ce_delta": round(float(ce_gr.get("delta") or 0), 2),
+            "ce_theta": round(float(ce_gr.get("theta") or 0), 2),
             "pe_ltp": float(pe_md.get("ltp") or 0),
             "pe_oi": int(pe_oi),
+            "pe_doi": int(pe_doi),
+            "pe_vol": int(float(pe_md.get("volume") or 0)),
             "pe_iv": round(float(pe_gr.get("iv") or 0), 1),
             "pe_delta": round(float(pe_gr.get("delta") or 0), 2),
+            "pe_theta": round(float(pe_gr.get("theta") or 0), 2),
         }
     pcr = round(pe_total / ce_total, 2) if ce_total > 0 else 1.0
     call_wall = max(call_walls, key=call_walls.get) if call_walls else None
@@ -208,6 +218,8 @@ def parse_upstox_chain(recs, target_strike=None):
         "call_wall": call_wall,
         "put_wall": put_wall,
         "max_pain": max_pain,
+        "ce_doi_total": int(sum(q["ce_doi"] for q in quotes.values())),
+        "pe_doi_total": int(sum(q["pe_doi"] for q in quotes.values())),
         "quotes": quotes,
     }
 
@@ -388,9 +400,11 @@ def analyze_index(name, ticker, step, expiry_weekdays, oc_sym, upstox_token=''):
     bb_w = float((4 * bb_std.iloc[-1]) / bb_mid.iloc[-1] * 100) if bb_mid.iloc[-1] > 0 else 1.0
     coil_tight = atr_squeeze or bb_w < 0.28
 
-    # Require 2 consecutive closed/live candles in trend direction (blocks single-candle fakeout!)
+    # 2-bar confirmation for BLAST; 1-bar momentum for ACTIVE (prevents missing -200 pt moves!)
     last_green = (float(c.iloc[-1]) >= float(o.iloc[-1])) and (float(c.iloc[-2]) >= float(o.iloc[-2]))
     last_red = (float(c.iloc[-1]) <= float(o.iloc[-1])) and (float(c.iloc[-2]) <= float(o.iloc[-2]))
+    bar_green = float(c.iloc[-1]) >= float(o.iloc[-1])
+    bar_red = float(c.iloc[-1]) <= float(o.iloc[-1])
     last_range = float(h.iloc[-1] - l.iloc[-1])
     expansion = last_range >= 1.25 * atr14 if atr14 > 0 else False
 
@@ -440,14 +454,20 @@ def analyze_index(name, ticker, step, expiry_weekdays, oc_sym, upstox_token=''):
             ce_sc += 10
         elif oc["pcr"] <= 0.85:
             pe_sc += 10
+        pe_doi_t = oc.get("pe_doi_total", 0)
+        ce_doi_t = oc.get("ce_doi_total", 0)
+        if pe_doi_t > 0 and pe_doi_t > ce_doi_t * 1.25:
+            ce_sc += 8
+        elif ce_doi_t > 0 and ce_doi_t > pe_doi_t * 1.25:
+            pe_sc += 8
     ce_sc, pe_sc = min(100, ce_sc), min(100, pe_sc)
 
     now_ist = datetime.now(IST)
     hhmm = now_ist.hour * 100 + now_ist.minute
     is_expiry_day = now_ist.weekday() in expiry_weekdays
 
-    # Sideways theta-decay blocker (NEVER buy options in ADX < 20 chop!)
-    sideways = (adx < 20) or (cpr_w > 0.65)
+    # Sideways theta-decay blocker (NEVER buy options in ADX < 18 chop!)
+    sideways = (adx < 18) or (cpr_w > 0.75)
 
     # Spot risk/target based on 5m ATR
     sl_dist = max(1.5 * atr14, ltp * 0.002)
@@ -499,6 +519,30 @@ def analyze_index(name, ticker, step, expiry_weekdays, oc_sym, upstox_token=''):
                 "spot_t1": round(ltp - 2.0 * sl_dist, 1), "spot_t2": round(ltp - 3.2 * sl_dist, 1),
             }
 
+    # 3) ACTIVE Intraday CE / PE (Fixed: catches real +/-150-250 pt index moves cleanly!)
+    if signal is None and not sideways and adx >= 18:
+        pcr_val = oc["pcr"] if oc else None
+        pcr_ce_ok = (pcr_val is None) or (pcr_val >= 0.80)
+        pcr_pe_ok = (pcr_val is None) or (pcr_val <= 1.25)
+        if (st == 1) and (ema9 > ema21) and (pdi > mdi) and ltp > ivwap and (ltp > orb_hi or ltp >= day_hi * 0.998) and bar_green and ce_sc >= 60 and pcr_ce_ok:
+            signal = {
+                "kind": "ACTIVE", "side": "CE", "strike": f"{name} {atm} CE",
+                "score": ce_sc, "spot_sl": round(ltp - sl_dist, 1),
+                "spot_t1": round(ltp + 1.8 * sl_dist, 1), "spot_t2": round(ltp + 3.0 * sl_dist, 1),
+            }
+        elif (st == -1) and (ema9 < ema21) and (mdi > pdi) and ltp < ivwap and (ltp < orb_lo or ltp <= day_lo * 1.002) and bar_red and pe_sc >= 60 and pcr_pe_ok:
+            signal = {
+                "kind": "ACTIVE", "side": "PE", "strike": f"{name} {atm} PE",
+                "score": pe_sc, "spot_sl": round(ltp + sl_dist, 1),
+                "spot_t1": round(ltp - 1.8 * sl_dist, 1), "spot_t2": round(ltp - 3.0 * sl_dist, 1),
+            }
+
+    print(
+        f"[{name}] LTP={ltp:.1f} chg={(ltp/prev_cl-1)*100:+.2f}% st={'G' if st==1 else 'R'} "
+        f"ADX={adx} CE={ce_sc} PE={pe_sc} PCR={oc['pcr'] if oc else 'NA'} "
+        f"sideways={sideways} src={oc.get('source','NA') if oc else 'NONE'} sig={signal['kind']+'-'+signal['side'] if signal else 'NONE'}"
+    )
+
     return {
         "name": name,
         "ltp": round(ltp, 1),
@@ -539,8 +583,12 @@ def run():
         print(f"Outside option trading window ({hhmm}). Skipping.")
         return
 
-    vix_df = fetch_yahoo("^INDIAVIX", rng="5d", interval="1d")
-    vix = round(float(vix_df["close"].iloc[-1]), 2) if (vix_df is not None and len(vix_df) > 0) else None
+    up_vix = fetch_upstox_ltp(upstox_token, "NSE_INDEX|India VIX") if upstox_token else None
+    if up_vix and up_vix > 0:
+        vix = round(up_vix, 2)
+    else:
+        vix_df = fetch_yahoo("^INDIAVIX", rng="5d", interval="1d")
+        vix = round(float(vix_df["close"].iloc[-1]), 2) if (vix_df is not None and len(vix_df) > 0) else None
     max_hz_rs = round(capital * 0.005)  # 0.5% max risk for Hero-to-Zero!
     max_int_rs = round(capital * 0.01)  # 1.0% max risk for normal Intraday!
 
@@ -583,7 +631,7 @@ def run():
     alerts = []
     for x in results:
         sig = x["signal"]
-        if not sig or count >= 6:
+        if not sig or count >= 4:
             continue
         key = f"{x['name']}_{sig['kind']}_{sig['side']}"
         if key in sent:
@@ -600,16 +648,20 @@ def run():
             q_hit = (oc.get("quotes") or {}).get(st_num)
             if q_hit:
                 if sig["side"] == "CE" and q_hit["ce_ltp"] > 0:
-                    oc_txt += f"\n  Live Opt: <b>₹{q_hit['ce_ltp']:.1f}</b> | IV {q_hit['ce_iv']}% | Delta {q_hit['ce_delta']} | OI {q_hit['ce_oi']:,}"
+                    oc_txt += f"\n  Live Opt: <b>₹{q_hit['ce_ltp']:.1f}</b> | IV {q_hit['ce_iv']}% | Δ {q_hit['ce_delta']} | θ {q_hit.get('ce_theta',0)} | OI {q_hit['ce_oi']:,} ({q_hit.get('ce_doi',0):+,}) | Vol {q_hit.get('ce_vol',0):,}"
                 elif sig["side"] == "PE" and q_hit["pe_ltp"] > 0:
-                    oc_txt += f"\n  Live Opt: <b>₹{q_hit['pe_ltp']:.1f}</b> | IV {q_hit['pe_iv']}% | Delta {q_hit['pe_delta']} | OI {q_hit['pe_oi']:,}"
+                    oc_txt += f"\n  Live Opt: <b>₹{q_hit['pe_ltp']:.1f}</b> | IV {q_hit['pe_iv']}% | Δ {q_hit['pe_delta']} | θ {q_hit.get('pe_theta',0)} | OI {q_hit['pe_oi']:,} ({q_hit.get('pe_doi',0):+,}) | Vol {q_hit.get('pe_vol',0):,}"
         if sig["kind"] == "HERO-ZERO":
             header = f"🎰 <b>HERO-TO-ZERO ALERT [{sig['strike']}]</b>"
             risk_line = f"⚠️ <b>HIGH RISK (Can go ₹0!):</b> Max ₹{max_hz_rs:,} (0.5% cap only!)"
         elif sig["kind"] == "BLAST":
             icon = "🚀" if sig["side"] == "CE" else "💥"
-            header = f"{icon} <b>BLAST-ONLY {sig['side']} [{sig['strike']}]</b>"
-            risk_line = f"Max Option Risk: <b>₹{max_int_rs:,}</b> (1% cap)"
+            header = f"{icon} <b>A++ BLAST {sig['side']} [{sig['strike']}]</b>"
+            risk_line = f"Max Option Risk: <b>₹{max_int_rs:,}</b> (1% cap | Opt SL ~25–30%)"
+        else:
+            icon = "📈" if sig["side"] == "CE" else "📉"
+            header = f"{icon} <b>ACTIVE {sig['side']} [{sig['strike']}]</b>"
+            risk_line = f"Max Option Risk: <b>₹{max_int_rs:,}</b> (1% cap | Opt SL ~25%)"
         alerts.append(
             f"{header}\n"
             f"  Spot: <b>{x['ltp']:,.1f}</b> ({x['chg_pct']:+.2f}%) | Score <b>{sig['score']}/100</b> | MTF {x['htf']} | ADX {x['adx']}\n"
@@ -619,13 +671,13 @@ def run():
         )
 
     if not alerts:
-        print("No BLAST-ONLY CE/PE setup right now (strict coil+expansion+3-TF filter).")
+        print("No ACTIVE/BLAST CE/PE setup right now (Upstox V4 checked all 4 indices).")
         return
 
     vix_warn = " | ⚠️ HIGH VIX" if (vix is not None and vix >= 20) else ""
     msg = (
-        f"<b>⚡ ALL-INDEX BLAST-ONLY OPTIONS ({time_str})</b>\n"
-        f"<b>India VIX:</b> {vix if vix else 'N/A'}{vix_warn}\n"
+        f"<b>⚡ ALL-INDEX ACTIVE CE/PE ({time_str})</b>\n"
+        f"<b>Feed:</b> {'Upstox LIVE ✅' if any(x['oc'] and x['oc'].get('source') == 'UPSTOX' for x in results) else 'Yahoo/NSE fallback'} | <b>VIX:</b> {vix if vix else 'N/A'}{vix_warn}\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
         + "\n\n".join(alerts)
         + "\n\n<i>Rule: Avoid averaging losers. Option buying loses to theta in sideways markets.</i>"
